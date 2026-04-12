@@ -376,7 +376,22 @@ class EnphaseDataCloud:
     async def async_update(self):
         """Update the data from the Enphase Monitoring API."""
         
-        resp = await self.session.get(self.url)
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:149.0) Gecko/20100101 Firefox/149.0',
+            'Accept': '*/*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            # 'Accept-Encoding': 'gzip, deflate, br, zstd',
+            #'e-auth-token': 'sessionID-DoesNotLookLikeNeeded',
+            'X-Requested-With': 'XMLHttpRequest',
+            'DNT': '1',
+            'Sec-GPC': '1',
+            'Connection': 'keep-alive',
+            'Referer': f'https://enlighten.enphaseenergy.com/web/{self.siteID}/today/graph/hours?v=3.4.0',
+            'Sec-Fetch-Dest': 'empty',
+            'Sec-Fetch-Mode': 'cors',
+            'Sec-Fetch-Site': 'same-origin',
+        }
+        resp = await self.session.get(self.url,headers=headers)
         if resp.status != 200:
             _LOGGER.error(f"{resp.url} returned {resp.status}")
             return
