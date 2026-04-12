@@ -244,10 +244,29 @@ async def async_setup_platform(
     siteID = config[CONF_SITEID]
     
     session = async_get_clientsession(hass)
-        
+    
+    headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:149.0) Gecko/20100101 Firefox/149.0',
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'Accept-Language': 'en-US,en;q=0.9',
+    # 'Accept-Encoding': 'gzip, deflate, br, zstd',
+    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'e-auth-token': 'null',
+    'X-Requested-With': 'XMLHttpRequest',
+    'Origin': 'https://enlighten.enphaseenergy.com',
+    'DNT': '1',
+    'Sec-GPC': '1',
+    'Connection': 'keep-alive',
+    'Referer': 'https://enlighten.enphaseenergy.com/web',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+    'Priority': 'u=0',
+    }
+    
     # Get 12-month Token for local access
     postData = {'user[email]': userName, 'user[password]': password}
-    response = await session.post('https://enlighten.enphaseenergy.com/login/login.json?',data=postData)
+    response = await session.post('https://enlighten.enphaseenergy.com/login/login.json',headers=headers,data=postData)
     if response.status != 200:
         _LOGGER.error(f"{response.url} returned {response.status}")
         return
