@@ -9,6 +9,7 @@ import logging
 import statistics
 
 import json
+import re
 import requests
 
 from requests.exceptions import ConnectTimeout, HTTPError
@@ -26,6 +27,15 @@ from aiohttp import ClientError, ClientResponseError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER = logging.getLogger(__name__)
+
+BROWSER_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0',
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'X-Requested-With': 'XMLHttpRequest',
+    'Origin': 'https://enlighten.enphaseenergy.com',
+    'Referer': 'https://enlighten.enphaseenergy.com/web/3376117?v=3.4.0',
+}
 
 from homeassistant.components.sensor import (
     PLATFORM_SCHEMA,
@@ -360,21 +370,97 @@ class EnphaseDataCloud:
         self.session = async_get_clientsession(self.hass)
         self.data = {}
         self.token = ''
+        self.signed_in = False
         self.url = "https://enlighten.enphaseenergy.com/pv/systems/" + self.siteID + "/today"
-        self.login()
         
-    async def login(self):
-        auth_data = {        
-        'user[email]':     self.userName,
-        'user[password]':  self.password,
-        }
-        
-        await self.session.post("https://enlighten.enphaseenergy.com/login/login.json",data=auth_data)
-        
+    async def async_login(self):
+        """Log in to Enlighten (flow from enlighten.fulllogin.har).
+
+        1. GET /login -> sets locale + _enlighten_4_session cookies, and the
+           page carries the CSRF authenticity_token for the sign-in form.
+        2. POST /login/login with the form fields. The 302 response Set-Cookies
+           a fresh _enlighten_4_session, which self.session's cookie jar keeps.
+           That cookie is what the pv/ endpoints and the bearer_token call require.
+        Returns True on success."""
+        resp = await self.session.get(
+            'https://enlighten.enphaseenergy.com/login',
+            headers=BROWSER_HEADERS,
+        )
+        if resp.status != 200:
+            _LOGGER.error(f"{resp.url} returned {resp.status}")
+            return False
+
+        html = await resp.text()
+        # Rails page: hidden form input and an equivalent csrf meta tag carry
+        # the token; accept either, tolerate attribute order.
+        m = re.search(r'name="authenticity_token"[^>]*?value="([^"]+)"', html) or \
+            re.search(r'name="csrf-token"[^>]*?content="([^"]+)"', html)
+        if not m:
+            # If the jar already holds a logged-in _enlighten_4_session, GET
+            # /login 302-redirects to /web/... which has no sign-in form.
+            # Nothing to post; reuse the session as-is and let the API calls
+            # tell us whether it is good.
+            if '/web/' in str(resp.url):
+                _LOGGER.debug('GET /login redirected to /web/: jar already logged in')
+                return True
+            _LOGGER.error('could not find authenticity_token on login page')
+            return False
+
+        resp = await self.session.post(
+            'https://enlighten.enphaseenergy.com/login/login',
+            headers={
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Referer': 'https://enlighten.enphaseenergy.com/login',
+            },
+            data={
+                'utf8': '✓',
+                'authenticity_token': m.group(1),
+                'user[email]': self.userName,
+                'user[password]': self.password,
+                'secured_user': 'true',
+                'locale': 'en',
+                'commit': 'Sign In',
+            },
+            allow_redirects=False,
+        )
+        if 'set-cookie' not in resp.headers:  # CaseInsensitiveDict
+            _LOGGER.error('login failed: no Set-Cookie in response')
+            return False
+        return True
+
+    async def async_get_token(self):
+        """POST /app-api/authentication/bearer_token using the logged-in
+        session cookies (in particular _enlighten_4_session). The token
+        is not required by the pv/ endpoint but is kept for reference."""
+        resp = await self.session.post(
+            'https://enlighten.enphaseenergy.com/app-api/authentication/bearer_token'
+            f'?email_id={self.userName}&app_name=enstore',
+            headers={
+                **BROWSER_HEADERS,
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            },
+            data={'skipEAuth': 'true'},
+        )
+        if resp.status != 200:
+            _LOGGER.error(f"{resp.url} returned {resp.status}")
+            return False
+        try:
+            self.token = (await resp.json())['token']
+        except (ValueError, KeyError):
+            _LOGGER.error('bearer_token response had no token')
+            return False
+        return True
         
     @Throttle(UPDATE_DELAY_CLOUD)
     async def async_update(self):
         """Update the data from the Enphase Monitoring API."""
+        
+        # Log in on first run; self.signed_in is reset if the session turns out invalid
+        if not self.signed_in:
+            if not await self.async_login():
+                return
+            await self.async_get_token()
+            self.signed_in = True
         
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:149.0) Gecko/20100101 Firefox/149.0',
@@ -393,8 +479,14 @@ class EnphaseDataCloud:
         }
         resp = await self.session.get(self.url,headers=headers)
         if resp.status != 200:
-            _LOGGER.error(f"{resp.url} returned {resp.status}")
-            return
+            # session cookie may have gone stale/invalid -> re-auth once and retry
+            if await self.async_login():
+                await self.async_get_token()
+                resp = await self.session.get(self.url, headers=headers)
+            if resp.status != 200:
+                self.signed_in = False
+                _LOGGER.error(f"{resp.url} returned {resp.status}")
+                return
 
         responseJSON = await resp.json()
                     
@@ -488,7 +580,7 @@ class EnphaseDataInverters:
         self.headers = headers
         self.ipaddress = ipaddress
         self.data = {}
-        
+    
     @Throttle(UPDATE_DELAY_INVERTER)
     async def async_update(self):
         """Update the data from the Enphase Monitoring API."""
